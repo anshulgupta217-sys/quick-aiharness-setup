@@ -190,39 +190,14 @@ function Set-BoundlessProfile {
   Write-Step 'Boundless profile (codex --profile boundless)'
   if ($SkipBoundless) { Write-Warn2 'skipped (-SkipBoundless)'; return }
 
-  $cfg = Join-Path $CodexHome 'config.toml'
-  $cfgText = if (Test-Path $cfg) { [IO.File]::ReadAllText($cfg) } else { '' }
-  if (($cfgText -match '(?m)^\[model_providers\.boundless\]') -and ($cfgText -notmatch '# >>> boundless-provider >>>')) {
-    Write-Warn2 "[model_providers.boundless] already defined by you in $cfg; leaving it"
-  } else {
-    $provider = @"
-[model_providers.boundless]
-name = "Boundless"
-base_url = "$BoundlessBaseUrl"
-env_key = "BOUNDLESS_API_KEY"
-wire_api = "responses"
-"@
-    Set-Block $cfg '# >>> boundless-provider >>>' '# <<< boundless-provider <<<' $provider
-    Write-Ok "provider in $cfg"
-  }
-
-  # Codex >= 0.134 loads <CODEX_HOME>\<profile>.config.toml on --profile <profile>.
-  $profileFile = Join-Path $CodexHome 'boundless.config.toml'
-  $profileText = @"
-# Boundless profile: codex --profile boundless   (alias: codex-boundless)
-# Models: https://boundless.network/models   Docs: https://inference.boundless.network/docs
-model_provider = "boundless"
-model = "$BoundlessModel"
-model_reasoning_effort = "high"
-approval_policy = "on-request"
-sandbox_mode = "workspace-write"
-"@
-  if ($DryRun) { Write-Host "  [dry-run] write $profileFile" }
-  else { [IO.File]::WriteAllText($profileFile, ($profileText -replace "`r`n", "`n") + "`n", $Utf8NoBom) }
-  Write-Ok "profile $profileFile (model: $BoundlessModel)"
-
-  # API key: stored as a user environment variable.
+  # API key -> <CODEX_HOME>\boundless.key, readable only by this user. Codex reads it through a
+  # provider auth command, so the Codex app works too (it may not see new env vars until sign-out).
+  $keyFile = Join-Path $CodexHome 'boundless.key'
   $key = $env:BOUNDLESS_API_KEY
+  if (-not $key -and (Test-Path $keyFile)) {
+    $key = ([IO.File]::ReadAllText($keyFile)).Trim()
+    if ($key) { Write-Ok "using key already in $keyFile" }
+  }
   if (-not $key -and -not $Yes -and [Environment]::UserInteractive) {
     Write-Host '  Boundless API key (create one at https://inference.boundless.network/settings/api-keys)'
     $secure = Read-Host '  Paste key, or Enter to skip' -AsSecureString
@@ -230,24 +205,96 @@ sandbox_mode = "workspace-write"
     try { $key = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
     finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
   }
+  if ($key) { $key = $key.Trim() }
   if ($key -and -not $DryRun) {
+    New-Item -ItemType Directory -Force -Path $CodexHome | Out-Null
+    [IO.File]::WriteAllText($keyFile, "$key`r`n", [Text.Encoding]::ASCII)
+    # Restrict the file to the current user.
+    & icacls $keyFile /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null
+    # Also keep the env var for terminals and scripts.
     [Environment]::SetEnvironmentVariable('BOUNDLESS_API_KEY', $key, 'User')
     $env:BOUNDLESS_API_KEY = $key
-    Write-Ok 'key saved as user env var BOUNDLESS_API_KEY'
+    Write-Ok "key saved to $keyFile (and user env var BOUNDLESS_API_KEY)"
   } elseif (-not $key) {
-    Write-Warn2 "no key stored; later: [Environment]::SetEnvironmentVariable('BOUNDLESS_API_KEY','<key>','User')"
+    Write-Warn2 "no key stored; later: Set-Content -NoNewline '$keyFile' '<key>'"
   }
 
-  # codex-boundless shortcut: PowerShell profile function + .cmd shim for cmd.exe.
-  $psFn = "function codex-boundless { codex --profile boundless @args }"
+  $cfg = Join-Path $CodexHome 'config.toml'
+  $cfgText = if (Test-Path $cfg) { [IO.File]::ReadAllText($cfg) } else { '' }
+  if (($cfgText -match '(?m)^\[model_providers\.boundless\]') -and ($cfgText -notmatch '# >>> boundless-provider >>>')) {
+    Write-Warn2 "[model_providers.boundless] already defined by you in $cfg; leaving it"
+  } else {
+    $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    # TOML literal strings ('...') keep Windows backslashes as-is.
+    $provider = @"
+[model_providers.boundless]
+name = "Boundless"
+base_url = "$BoundlessBaseUrl"
+wire_api = "responses"
+
+[model_providers.boundless.auth]
+command = '$cmdExe'
+args = ['/d', '/c', 'type', '$keyFile']
+refresh_interval_ms = 0
+"@
+    Set-Block $cfg '# >>> boundless-provider >>>' '# <<< boundless-provider <<<' $provider
+    Write-Ok "provider in $cfg (key read from $keyFile)"
+  }
+
+  # Model catalog: makes /model and -m list Boundless models in this profile.
+  $catalog = Join-Path $CodexHome 'boundless-models.json'
+  $generator = Join-Path $CodexHome 'boundless-models.mjs'
+  $catalogLine = ''
+  if ($DryRun) {
+    Write-Host "  [dry-run] node boundless-models.mjs --out $catalog --default $BoundlessModel"
+    $catalogLine = "model_catalog_json = '$catalog'"
+  } else {
+    Copy-Item (Join-Path $PSScriptRoot 'boundless-models.mjs') $generator -Force
+    & node $generator --out $catalog --default $BoundlessModel | Out-Host
+    if ($LASTEXITCODE -eq 0) {
+      $catalogLine = "model_catalog_json = '$catalog'"   # TOML literal string: backslashes kept as-is
+      Write-Ok "model catalog $catalog"
+    } else {
+      Write-Warn2 'model catalog not built; /model will not list Boundless models (use -m <model-id>)'
+    }
+  }
+
+  # Codex >= 0.134 loads <CODEX_HOME>\<profile>.config.toml on --profile <profile>.
+  $profileFile = Join-Path $CodexHome 'boundless.config.toml'
+  $profileText = @"
+# Boundless profile: codex --profile boundless   (alias: codex-boundless)
+# Models: https://boundless.network/models   Docs: https://inference.boundless.network/docs
+# Switch model inside Codex with /model, or start with: codex-boundless -m <model-id>
+model_provider = "boundless"
+model = "$BoundlessModel"
+model_reasoning_effort = "high"
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+$catalogLine
+"@
+  if ($DryRun) { Write-Host "  [dry-run] write $profileFile" }
+  else { [IO.File]::WriteAllText($profileFile, ($profileText -replace "`r`n", "`n").TrimEnd() + "`n", $Utf8NoBom) }
+  Write-Ok "profile $profileFile (model: $BoundlessModel)"
+
+  # Shortcuts: PowerShell profile functions + .cmd shims for cmd.exe.
+  $psFn = @"
+function codex-boundless { codex --profile boundless @args }
+function codex-boundless-models { node "$generator" --out "$catalog" @args }
+"@
   Set-Block $PROFILE '# >>> codex-boundless >>>' '# <<< codex-boundless <<<' $psFn
   $npmBin = Join-Path $env:APPDATA 'npm'
   if (Test-Path $npmBin) {
-    $shim = Join-Path $npmBin 'codex-boundless.cmd'
-    if ($DryRun) { Write-Host "  [dry-run] write $shim" }
-    else { [IO.File]::WriteAllText($shim, "@echo off`r`ncodex --profile boundless %*`r`n", [Text.Encoding]::ASCII) }
+    $shims = @{
+      'codex-boundless.cmd'        = "@echo off`r`ncodex --profile boundless %*`r`n"
+      'codex-boundless-models.cmd' = "@echo off`r`nnode `"$generator`" --out `"$catalog`" %*`r`n"
+    }
+    foreach ($name in $shims.Keys) {
+      $shim = Join-Path $npmBin $name
+      if ($DryRun) { Write-Host "  [dry-run] write $shim" }
+      else { [IO.File]::WriteAllText($shim, $shims[$name], [Text.Encoding]::ASCII) }
+    }
   }
-  Write-Ok 'codex-boundless shortcut added (PowerShell profile + cmd shim)'
+  Write-Ok 'codex-boundless, codex-boundless-models shortcuts added (PowerShell profile + cmd shims)'
 }
 
 # ---------- main ----------
@@ -266,6 +313,7 @@ Write-Step 'Done'
   Sign in (OpenAI):  codex login
   Default Codex:     codex
   Boundless models:  codex-boundless        (or: codex --profile boundless)
-  Other model:       codex --profile boundless -m z-ai/glm-5.3
+  Pick model:        /model inside codex-boundless, or codex-boundless -m z-ai/glm-5.3
+  Refresh models:    codex-boundless-models
   RTK savings:       rtk gain
 "@ | Write-Host

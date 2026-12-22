@@ -11,7 +11,8 @@
 #   ./setup.sh [--yes] [--skip-rtk] [--skip-caveman] [--skip-boundless] [--dry-run]
 #
 # Environment overrides:
-#   BOUNDLESS_API_KEY   key to store for the boundless profile (otherwise prompted)
+#   BOUNDLESS_API_KEY   key to store for the boundless profile (otherwise prompted;
+#                       saved to ~/.codex/boundless.key)
 #   BOUNDLESS_MODEL     default model for the profile (default: moonshotai/kimi-k3.1-pro)
 #   CODEX_HOME          Codex config dir (default: ~/.codex)
 
@@ -35,6 +36,7 @@ for arg in "$@"; do
   esac
 done
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 BOUNDLESS_BASE_URL="https://api.inference.boundless.network/v1"
 BOUNDLESS_MODEL="${BOUNDLESS_MODEL:-moonshotai/kimi-k3.1-pro}"
@@ -214,6 +216,29 @@ setup_boundless() {
   step "Boundless profile (codex --profile boundless)"
   if [ "$SKIP_BOUNDLESS" -eq 1 ]; then warn "skipped (--skip-boundless)"; return; fi
 
+  # API key -> $CODEX_HOME/boundless.key (mode 600). Codex reads it through a provider
+  # auth command, so it works in the Codex app too (GUI apps do not load ~/.zshrc / ~/.bashrc).
+  local key_file="$CODEX_HOME/boundless.key" key="${BOUNDLESS_API_KEY:-}"
+  if [ -z "$key" ] && [ -s "$key_file" ]; then
+    key="$(tr -d '[:space:]' < "$key_file")"
+    ok "using key already in $key_file"
+  fi
+  if [ -z "$key" ] && [ -t 0 ] && [ "$ASSUME_YES" -eq 0 ]; then
+    echo "  Boundless API key (create one at https://inference.boundless.network/settings/api-keys)"
+    read -r -s -p "  Paste key, or Enter to skip: " key || true; echo
+    key="$(printf '%s' "$key" | tr -d '[:space:]')"
+  fi
+  if [ -n "$key" ] && [ "$DRY_RUN" -eq 0 ]; then
+    mkdir -p "$CODEX_HOME"
+    ( umask 077; printf '%s\n' "$key" > "$key_file" )
+    chmod 600 "$key_file"
+    rm -f "$CODEX_HOME/boundless.env"   # older setup versions
+    export BOUNDLESS_API_KEY="$key"
+    ok "key saved to $key_file"
+  elif [ -z "$key" ]; then
+    warn "no key stored; later: printf '%s\n' '<key>' > $key_file && chmod 600 $key_file"
+  fi
+
   local cfg="$CODEX_HOME/config.toml"
   if [ -f "$cfg" ] && grep -q '^\[model_providers\.boundless\]' "$cfg" \
      && ! grep -q '^# >>> boundless-provider >>>' "$cfg"; then
@@ -223,10 +248,29 @@ setup_boundless() {
 [model_providers.boundless]
 name = "Boundless"
 base_url = "$BOUNDLESS_BASE_URL"
-env_key = "BOUNDLESS_API_KEY"
 wire_api = "responses"
+
+[model_providers.boundless.auth]
+command = "/bin/cat"
+args = ['$key_file']
+refresh_interval_ms = 0
 EOF
-    ok "provider in $cfg"
+    ok "provider in $cfg (key read from $key_file)"
+  fi
+
+  # Model catalog: makes /model and -m list Boundless models in this profile.
+  local catalog="$CODEX_HOME/boundless-models.json" catalog_line=""
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "  [dry-run] node boundless-models.mjs --out $catalog --default $BOUNDLESS_MODEL"
+    catalog_line="model_catalog_json = '$catalog'"
+  else
+    cp "$SCRIPT_DIR/boundless-models.mjs" "$CODEX_HOME/boundless-models.mjs"
+    if node "$CODEX_HOME/boundless-models.mjs" --out "$catalog" --default "$BOUNDLESS_MODEL"; then
+      catalog_line="model_catalog_json = '$catalog'"
+      ok "model catalog $catalog"
+    else
+      warn "model catalog not built; /model will not list Boundless models (use -m <model-id>)"
+    fi
   fi
 
   # Codex >= 0.134 loads ~/.codex/<profile>.config.toml on --profile <profile>.
@@ -236,35 +280,23 @@ EOF
     cat > "$CODEX_HOME/boundless.config.toml" <<EOF
 # Boundless profile: codex --profile boundless   (alias: codex-boundless)
 # Models: https://boundless.network/models   Docs: https://inference.boundless.network/docs
+# Switch model inside Codex with /model, or start with: codex-boundless -m <model-id>
 model_provider = "boundless"
 model = "$BOUNDLESS_MODEL"
 model_reasoning_effort = "high"
 approval_policy = "on-request"
 sandbox_mode = "workspace-write"
+$catalog_line
 EOF
   fi
   ok "profile $CODEX_HOME/boundless.config.toml (model: $BOUNDLESS_MODEL)"
 
-  # API key: stored in a 600-mode env file, sourced from the shell rc.
-  local env_file="$CODEX_HOME/boundless.env" key="${BOUNDLESS_API_KEY:-}"
-  if [ -z "$key" ] && [ -t 0 ] && [ "$ASSUME_YES" -eq 0 ]; then
-    echo "  Boundless API key (create one at https://inference.boundless.network/settings/api-keys)"
-    read -r -s -p "  Paste key, or Enter to skip: " key || true; echo
-  fi
-  if [ -n "$key" ] && [ "$DRY_RUN" -eq 0 ]; then
-    umask 077
-    printf 'export BOUNDLESS_API_KEY=%q\n' "$key" > "$env_file"
-    chmod 600 "$env_file"
-    ok "key saved to $env_file"
-  elif [ -z "$key" ]; then
-    warn "no key stored; later: echo 'export BOUNDLESS_API_KEY=...' > $env_file && chmod 600 $env_file"
-  fi
-
   upsert_block "$RC_FILE" "codex-boundless" <<EOF
-[ -f "$env_file" ] && . "$env_file"
+[ -f "$key_file" ] && export BOUNDLESS_API_KEY="\$(cat "$key_file")"
 alias codex-boundless='codex --profile boundless'
+alias codex-boundless-models='node "$CODEX_HOME/boundless-models.mjs" --out "$catalog"'
 EOF
-  ok "alias codex-boundless + key loader in $RC_FILE"
+  ok "aliases codex-boundless, codex-boundless-models in $RC_FILE"
 }
 
 # ---------- main ----------
@@ -284,6 +316,7 @@ cat <<EOF
   Sign in (OpenAI):  codex login
   Default Codex:     codex
   Boundless models:  codex-boundless        (or: codex --profile boundless)
-  Other model:       codex --profile boundless -m z-ai/glm-5.3
+  Pick model:        /model inside codex-boundless, or codex-boundless -m z-ai/glm-5.3
+  Refresh models:    codex-boundless-models
   RTK savings:       rtk gain
 EOF
