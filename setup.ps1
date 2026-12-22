@@ -10,7 +10,7 @@
     - A "boundless" Codex profile (https://boundless.network)
 
   Run:
-    powershell -ExecutionPolicy Bypass -File .\setup.ps1 [-Yes] [-SkipRtk] [-SkipCaveman] [-SkipBoundless] [-DryRun]
+    powershell -ExecutionPolicy Bypass -File .\setup.ps1 [-Yes] [-Force] [-SkipRtk] [-SkipCaveman] [-SkipBoundless] [-DryRun]
 
   Environment overrides:
     BOUNDLESS_API_KEY   key to store for the boundless profile (otherwise prompted)
@@ -23,7 +23,8 @@ param(
   [switch]$SkipRtk,
   [switch]$SkipCaveman,
   [switch]$SkipBoundless,
-  [switch]$DryRun
+  [switch]$DryRun,
+  [switch]$Force   # reinstall Codex and Caveman even when already up to date
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,7 +36,21 @@ $BoundlessModel   = if ($env:BOUNDLESS_MODEL) { $env:BOUNDLESS_MODEL } else { 'm
 $Utf8NoBom        = New-Object System.Text.UTF8Encoding($false)
 
 # ---------- helpers ----------
-function Write-Step($m) { Write-Host "`n==> $m" -ForegroundColor Cyan }
+$script:Clock = [Diagnostics.Stopwatch]::StartNew()
+$script:StepName = $null
+$script:StepStart = 0
+function Write-StepTime {
+  if ($script:StepName) {
+    $secs = [int](($script:Clock.ElapsedMilliseconds - $script:StepStart) / 1000)
+    Write-Host "  ($($script:StepName): ${secs}s)" -ForegroundColor DarkGray
+  }
+}
+function Write-Step($m) {
+  Write-StepTime
+  $script:StepName = $m
+  $script:StepStart = $script:Clock.ElapsedMilliseconds
+  Write-Host "`n==> $m" -ForegroundColor Cyan
+}
 function Write-Ok($m)   { Write-Host "  ok $m" -ForegroundColor Green }
 function Write-Warn2($m){ Write-Host "  warn $m" -ForegroundColor Yellow }
 function Stop-Setup($m) { Write-Host "  error $m" -ForegroundColor Red; exit 1 }
@@ -106,6 +121,21 @@ function Install-Node {
 # ---------- 2. Codex CLI ----------
 function Install-Codex {
   Write-Step 'Codex CLI'
+  # Skip the download when the installed version is already the latest.
+  if ((Test-Cmd codex) -and -not $Force) {
+    # Native stderr (Codex warnings) must not trip $ErrorActionPreference = 'Stop'.
+    $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $verOut = (& codex --version 2>$null | Out-String) } catch { $verOut = '' }
+    finally { $ErrorActionPreference = $prevEap }
+    $cur = [regex]::Match($verOut, '\d+\.\d+\.\d+').Value
+    $latest = $null
+    try { $latest = (Invoke-RestMethod -TimeoutSec 5 -Uri 'https://registry.npmjs.org/@openai/codex/latest').version } catch { }
+    if ($cur -and $cur -eq $latest) {
+      Write-Ok "codex $cur already latest"
+      if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $CodexHome | Out-Null }
+      return
+    }
+  }
   if (-not (Invoke-Step npm @('install', '-g', '@openai/codex@latest'))) { Stop-Setup 'npm install -g @openai/codex failed' }
   Update-SessionPath
   if (Test-Cmd codex) { Write-Ok (codex --version) } else { Write-Warn2 'codex not on PATH yet; open a new terminal' }
@@ -115,13 +145,17 @@ function Install-Codex {
 # ---------- 3. Caveman ----------
 function Install-Caveman {
   Write-Step 'Caveman (terse responses for Codex)'
-  if (Invoke-Step npx @('-y', 'github:JuliusBrussee/caveman', '--', '--only', 'codex')) {
+  $stamp = Join-Path $CodexHome '.caveman-installed'
+  $markDone = { if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $CodexHome | Out-Null; Get-Date | Out-File -Encoding ascii $stamp } }
+  if ((Test-Path $stamp) -and -not $Force) {
+    Write-Ok 'caveman already installed (use -Force to reinstall)'
+  } elseif (Invoke-Step npx @('-y', 'github:JuliusBrussee/caveman', '--', '--only', 'codex')) {
+    & $markDone
     Write-Ok 'caveman installer finished'
   } else {
     Write-Warn2 'caveman installer failed; falling back to skills CLI'
-    if (-not (Invoke-Step npx @('-y', 'skills', 'add', 'JuliusBrussee/caveman', '-g', '-a', 'codex', '-y'))) {
-      Write-Warn2 'skills fallback failed too'
-    }
+    if (Invoke-Step npx @('-y', 'skills', 'add', 'JuliusBrussee/caveman', '-g', '-a', 'codex', '-y')) { & $markDone }
+    else { Write-Warn2 'skills fallback failed too' }
   }
 
   # Always-on rule: Codex loads the global AGENTS.md every session.
@@ -307,6 +341,9 @@ if ($SkipCaveman) { Write-Warn2 'caveman skipped (-SkipCaveman)' } else { Instal
 Install-Rtk
 Set-BoundlessProfile
 
+Write-StepTime
+Write-Host "  total: $([int]($script:Clock.ElapsedMilliseconds / 1000))s" -ForegroundColor DarkGray
+$script:StepName = $null
 Write-Step 'Done'
 @"
   Open a new terminal so PATH and env vars apply.

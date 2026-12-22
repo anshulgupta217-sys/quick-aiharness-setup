@@ -31,6 +31,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 | bash | PowerShell | Effect |
 | --- | --- | --- |
 | `--yes` | `-Yes` | No prompts (installs RTK, skips the key prompt) |
+| `--force` | `-Force` | Reinstall Codex and Caveman even when already up to date |
 | `--skip-rtk` | `-SkipRtk` | Do not install RTK |
 | `--skip-caveman` | `-SkipCaveman` | Do not install Caveman |
 | `--skip-boundless` | `-SkipBoundless` | Do not create the Boundless profile |
@@ -90,6 +91,8 @@ The plain `codex` command (no profile) is unchanged and still shows OpenAI model
 Every block sits between `>>> name >>>` / `<<< name <<<` markers, so re-running the script updates it in place instead of duplicating it. To undo, delete those blocks and the `~/.codex/boundless*` files.
 
 ## Notes
+
+- Re-runs are fast: Codex is skipped when it is already the latest npm version, Caveman when `~/.codex/.caveman-installed` exists, and RTK when `rtk gain` works. Each step prints how long it took. A first run takes longest, mostly downloading Codex and Caveman with npm.
 
 - Codex gets the Boundless key from `~/.codex/boundless.key` through the provider `auth` command, not from an environment variable. GUI apps such as the Codex desktop app don't load shell rc files, and on Windows they only see new user env vars after a restart, so the env var alone gives `Missing environment variable: BOUNDLESS_API_KEY`. To change the key, re-run setup with `BOUNDLESS_API_KEY=<new key>`, or overwrite the file.
 

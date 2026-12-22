@@ -8,7 +8,8 @@
 #   - A "boundless" Codex profile (https://boundless.network)
 #
 # Usage:
-#   ./setup.sh [--yes] [--skip-rtk] [--skip-caveman] [--skip-boundless] [--dry-run]
+#   ./setup.sh [--yes] [--force] [--skip-rtk] [--skip-caveman] [--skip-boundless] [--dry-run]
+#   --force   reinstall Codex and Caveman even when already up to date
 #
 # Environment overrides:
 #   BOUNDLESS_API_KEY   key to store for the boundless profile (otherwise prompted;
@@ -23,10 +24,12 @@ SKIP_RTK=0
 SKIP_CAVEMAN=0
 SKIP_BOUNDLESS=0
 DRY_RUN=0
+FORCE=0
 
 for arg in "$@"; do
   case "$arg" in
     -y|--yes) ASSUME_YES=1 ;;
+    --force) FORCE=1 ;;
     --skip-rtk) SKIP_RTK=1 ;;
     --skip-caveman) SKIP_CAVEMAN=1 ;;
     --skip-boundless) SKIP_BOUNDLESS=1 ;;
@@ -44,7 +47,16 @@ OS="$(uname -s)"
 
 # ---------- helpers ----------
 c_blue=$'\033[34m'; c_green=$'\033[32m'; c_yellow=$'\033[33m'; c_red=$'\033[31m'; c_off=$'\033[0m'
-step() { printf '\n%s==>%s %s\n' "$c_blue" "$c_off" "$*"; }
+STEP_START=$SECONDS
+STEP_NAME=""
+step_time() { # print how long the previous step took
+  if [ -n "$STEP_NAME" ]; then printf '  (%s: %ss)\n' "$STEP_NAME" "$((SECONDS - STEP_START))"; fi
+}
+step() {
+  step_time
+  STEP_NAME="$1"; STEP_START=$SECONDS
+  printf '\n%s==>%s %s\n' "$c_blue" "$c_off" "$*"
+}
 ok()   { printf '%s  ok%s %s\n' "$c_green" "$c_off" "$*"; }
 warn() { printf '%s  warn%s %s\n' "$c_yellow" "$c_off" "$*"; }
 die()  { printf '%s  error%s %s\n' "$c_red" "$c_off" "$*" >&2; exit 1; }
@@ -104,6 +116,49 @@ upsert_md_block() { # upsert_md_block file marker
   { [ -s "$file" ] && echo; echo "<!-- >>> $marker >>> -->"; echo "$content"; echo "<!-- <<< $marker <<< -->"; } >> "$file"
 }
 
+# Read a secret from the terminal, echoing one '*' per character so the user sees
+# that typing/pasting works. Reads /dev/tty, so it also works under `curl ... | bash`.
+# Result goes to the global SECRET.
+read_secret() {
+  local prompt="$1" char
+  SECRET=""
+  printf '%s' "$prompt" > /dev/tty
+  while IFS= read -r -s -n1 char < /dev/tty; do
+    case "$char" in
+      ""|$'\n'|$'\r') break ;;                        # Enter
+      $'\x7f'|$'\b')                                  # Backspace
+        if [ -n "$SECRET" ]; then SECRET="${SECRET%?}"; printf '\b \b' > /dev/tty; fi ;;
+      *) SECRET+="$char"; printf '*' > /dev/tty ;;
+    esac
+  done
+  printf '\n' > /dev/tty
+}
+
+# Strip whitespace, control characters and bracketed-paste markers (ESC[200~ ... ESC[201~)
+# that some terminals wrap around pasted text.
+clean_key() {
+  printf '%s' "$1" | sed $'s/\x1b\\[20[01]~//g' | tr -d '[:space:][:cntrl:]'
+}
+
+# Show only the ends of a key, e.g. "bnd_ab12...wxyz (48 chars)".
+mask_key() {
+  local k="$1" n=${#1}
+  if [ "$n" -le 10 ]; then printf '%s chars' "$n"; else printf '%s...%s (%s chars)' "${k:0:6}" "${k:$((n-4))}" "$n"; fi
+}
+
+# Check a key against Boundless. Prints valid | invalid | http-<code> | offline.
+check_key() {
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+    -H "Authorization: Bearer $1" "$BOUNDLESS_BASE_URL/credits" 2>/dev/null || true)"
+  case "$code" in
+    200) echo valid ;;
+    401|403) echo invalid ;;
+    000|"") echo offline ;;
+    *) echo "http-$code" ;;
+  esac
+}
+
 node_major() { local v; v="$(node -v 2>/dev/null || true)"; v="${v#v}"; echo "${v%%.*}" | grep -E "^[0-9]+$" || echo 0; }
 
 # ---------- 1. Node.js ----------
@@ -148,6 +203,19 @@ npm_global() {
 # ---------- 2. Codex CLI ----------
 install_codex() {
   step "Codex CLI"
+  # Skip the download when the installed version is already the latest.
+  if have codex && [ "$FORCE" -eq 0 ]; then
+    local cur latest
+    cur="$(codex --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+    # npm registry JSON via curl: ~0.5s, versus several seconds for `npm view`.
+    latest="$(curl -fsS --max-time 5 https://registry.npmjs.org/@openai/codex/latest 2>/dev/null \
+      | grep -Eo '"version" *: *"[^"]+"' | head -1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+    if [ -n "$cur" ] && [ "$cur" = "$latest" ]; then
+      ok "codex $cur already latest"
+      run mkdir -p "$CODEX_HOME"
+      return
+    fi
+  fi
   if [ "$OS" = "Darwin" ] && have brew && ! have npm; then
     run brew install codex
   else
@@ -161,11 +229,19 @@ install_codex() {
 # ---------- 3. Caveman ----------
 install_caveman() {
   step "Caveman (terse responses for Codex)"
-  if run npx -y github:JuliusBrussee/caveman -- --only codex; then
+  local stamp="$CODEX_HOME/.caveman-installed"
+  if [ -f "$stamp" ] && [ "$FORCE" -eq 0 ]; then
+    ok "caveman already installed (use --force to reinstall)"
+  elif run npx -y github:JuliusBrussee/caveman -- --only codex; then
+    [ "$DRY_RUN" -eq 1 ] || { mkdir -p "$CODEX_HOME"; date > "$stamp"; }
     ok "caveman installer finished"
   else
     warn "caveman installer failed; falling back to skills CLI"
-    run npx -y skills add JuliusBrussee/caveman -g -a codex -y || warn "skills fallback failed too"
+    if run npx -y skills add JuliusBrussee/caveman -g -a codex -y; then
+      [ "$DRY_RUN" -eq 1 ] || { mkdir -p "$CODEX_HOME"; date > "$stamp"; }
+    else
+      warn "skills fallback failed too"
+    fi
   fi
 
   # Always-on rule. Codex plugin/skill installs do not auto-activate the mode,
@@ -218,16 +294,33 @@ setup_boundless() {
 
   # API key -> $CODEX_HOME/boundless.key (mode 600). Codex reads it through a provider
   # auth command, so it works in the Codex app too (GUI apps do not load ~/.zshrc / ~/.bashrc).
-  local key_file="$CODEX_HOME/boundless.key" key="${BOUNDLESS_API_KEY:-}"
-  if [ -z "$key" ] && [ -s "$key_file" ]; then
-    key="$(tr -d '[:space:]' < "$key_file")"
-    ok "using key already in $key_file"
-  fi
-  if [ -z "$key" ] && [ -t 0 ] && [ "$ASSUME_YES" -eq 0 ]; then
+  local key_file="$CODEX_HOME/boundless.key" key="" src="" status tries=0
+  local can_prompt=0
+  if [ "$ASSUME_YES" -eq 0 ] && { : < /dev/tty; } 2>/dev/null; then can_prompt=1; fi
+
+  # Candidates in order: env var, existing key file, prompt. Each one is checked against Boundless,
+  # so a stale env var or a mangled paste is caught here instead of as a 401 inside Codex.
+  if [ -n "${BOUNDLESS_API_KEY:-}" ]; then key="$(clean_key "$BOUNDLESS_API_KEY")"; src="env BOUNDLESS_API_KEY"
+  elif [ -s "$key_file" ]; then key="$(clean_key "$(cat "$key_file")")"; src="$key_file"; fi
+
+  while :; do
+    if [ -n "$key" ]; then
+      status="$(check_key "$key")"
+      case "$status" in
+        valid) ok "key from $src is valid ($(mask_key "$key"))"; break ;;
+        invalid) warn "key from $src was rejected by Boundless (401): $(mask_key "$key")"; key="" ;;
+        *) warn "could not verify key ($status); saving it anyway: $(mask_key "$key")"; break ;;
+      esac
+    fi
+    tries=$((tries + 1))
+    if [ "$can_prompt" -eq 0 ] || [ "$tries" -gt 3 ]; then break; fi
     echo "  Boundless API key (create one at https://inference.boundless.network/settings/api-keys)"
-    read -r -s -p "  Paste key, or Enter to skip: " key || true; echo
-    key="$(printf '%s' "$key" | tr -d '[:space:]')"
-  fi
+    echo "  Paste with Ctrl+Shift+V, Cmd+V, Shift+Insert or right-click. Each character shows as *."
+    read_secret "  Paste key, or Enter to skip: " || true
+    key="$(clean_key "$SECRET")"; src="prompt"
+    [ -n "$key" ] || break
+  done
+
   if [ -n "$key" ] && [ "$DRY_RUN" -eq 0 ]; then
     mkdir -p "$CODEX_HOME"
     ( umask 077; printf '%s\n' "$key" > "$key_file" )
@@ -236,7 +329,7 @@ setup_boundless() {
     export BOUNDLESS_API_KEY="$key"
     ok "key saved to $key_file"
   elif [ -z "$key" ]; then
-    warn "no key stored; later: printf '%s\n' '<key>' > $key_file && chmod 600 $key_file"
+    warn "no valid key stored; re-run setup, or: printf '%s\n' '<key>' > $key_file && chmod 600 $key_file"
   fi
 
   local cfg="$CODEX_HOME/config.toml"
@@ -310,6 +403,9 @@ install_codex
 install_rtk
 setup_boundless
 
+step_time
+printf '  total: %ss\n' "$SECONDS"
+STEP_NAME=""
 step "Done"
 cat <<EOF
   Reload shell:      source $RC_FILE
